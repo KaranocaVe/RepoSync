@@ -18,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +33,7 @@ GITCODE_WEB_BASE = "https://gitcode.com"
 GITCODE_RAW_BASE = "https://raw.gitcode.com"
 TARGET_PLATFORMS = ("gitee", "gitcode")
 RETRYABLE_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
-RELEASE_ARCHIVE_URL_MARKERS = ("/-/archive/", "/repository/archive/", "/archive/refs/tags/")
+RELEASE_ARCHIVE_URL_MARKERS = ("/-/archive/", "/repository/archive/", "/archive/refs/tags/", "/archive/refs/heads/")
 REPO_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 TRANSIENT_GIT_PUSH_MARKERS = (
     "http 408",
@@ -52,8 +52,13 @@ TRANSIENT_GIT_PUSH_MARKERS = (
 README_CANDIDATES = ("README.md", "README.rst", "README.txt", "README")
 GITHUB_WEB_HOSTS = {"github.com", "www.github.com"}
 GITHUB_RAW_HOSTS = {"raw.githubusercontent.com"}
-TRAILING_URL_PUNCTUATION = ".,;:!?"
-URL_PATTERN = re.compile(r"https?://[^\s<>'\"\)\]]+")
+TRAILING_URL_PUNCTUATION = ".,;:!?*。；，、！？："
+URL_PATTERN = re.compile(
+    r"https?://(?:[^\s<>'\"`\]()|]+|\([^\s<>'\"`\]()]*\))+|git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+)
+RELATIVE_RELEASE_LINK = re.compile(r"(?<=\]\()(?P<path>(?:\.\./){2,}releases(?=[/#?)])[^\s)<>]*)")
+DOC_SUFFIXES = {".md", ".markdown", ".mdx", ".rst", ".adoc"}
+DOC_EXCLUDED_DIRS = {"vendor", "node_modules", "third_party", "third-party", "testdata"}
 REWRITE_COMMIT_NAME = "repo-sync[bot]"
 REWRITE_COMMIT_EMAIL = "repo-sync[bot]@users.noreply.github.com"
 
@@ -85,6 +90,15 @@ class ReadmeRewriteResult:
     status: str
     readme_name: str | None = None
     replacements: int = 0
+    files_changed: int = 0
+
+
+@dataclass
+class LinkContext:
+    default_branch: str = ""
+    refs: tuple[str, ...] = ()
+    release_assets: dict[str, set[str]] = field(default_factory=dict)
+    latest_release: str = ""
 
 
 class SummaryBuffer:
@@ -410,7 +424,8 @@ def quote_repo_path(path: str) -> str:
 
 def with_original_query_fragment(url: str, original: urllib.parse.SplitResult) -> str:
     parsed = urllib.parse.urlsplit(url)
-    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, original.query, original.fragment))
+    query = "&".join(part for part in (parsed.query, original.query) if part)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, original.fragment))
 
 
 def split_trailing_url_punctuation(url: str) -> tuple[str, str]:
@@ -1044,14 +1059,11 @@ class GitCodeTargetClient(BaseTargetClient):
         return f"{self.repository_web_url(namespace, repo_name)}/tree/{encoded_ref}{suffix}"
 
     def raw_web_url(self, namespace: str, repo_name: str, ref: str, path: str) -> str:
-        encoded_ref = quote_component(ref)
         encoded_path = quote_repo_path(path)
         if not encoded_path:
             raise SyncError("raw README rewrite requires a non-empty path")
-        return (
-            f"{GITCODE_RAW_BASE}/{quote_component(namespace)}/{quote_component(repo_name)}/raw/"
-            f"{encoded_ref}/{encoded_path}"
-        )
+        base = f"{self.api_base}/repos/{quote_component(namespace)}/{quote_component(repo_name)}/raw/{encoded_path}"
+        return f"{base}?ref={quote_component(ref)}" if ref else base
 
     def upload_release_asset(self, namespace: str, repo_name: str, release: dict[str, Any], file_path: Path) -> Any:
         release_tag = release["tag_name"]
@@ -1263,6 +1275,51 @@ def find_root_readme_path(root_dir: Path) -> Path | None:
     return None
 
 
+def split_ref_path(parts: list[str], context: LinkContext, *, require_path: bool) -> tuple[str, str] | None:
+    if parts[:2] in (["refs", "heads"], ["refs", "tags"]):
+        parts = parts[2:]
+    if not parts:
+        return None
+    for length in range(len(parts) - int(require_path), 0, -1):
+        ref = "/".join(parts[:length])
+        if length == 1 or ref in context.refs:
+            if ref.startswith(("refs/heads/", "refs/tags/")):
+                ref = ref.split("/", 2)[2]
+            if ref == "HEAD" and context.default_branch:
+                ref = context.default_branch
+            return ref, "/".join(parts[length:])
+    return None
+
+
+def gitcode_release_path(parts: list[str], context: LinkContext) -> str | None:
+    if parts in ([], ["latest"]):
+        return "/".join(["releases", *parts])
+    if parts[0] == "tag":
+        tag = "/".join(parts[1:])
+        if tag in context.release_assets:
+            return f"releases/{quote_component(tag)}"
+        return None
+    if parts[:2] == ["latest", "download"]:
+        tag = context.latest_release
+    elif parts[0] == "download" and len(parts) >= 3:
+        tag = "/".join(parts[1:-1])
+    else:
+        return None
+    name = parts[-1]
+    if name in context.release_assets.get(tag, ()):
+        return f"releases/download/{quote_component(tag)}/{quote_component(name)}"
+    return None
+
+
+def gitcode_archive_url(namespace: str, repo_name: str, ref: str, extension: str) -> str:
+    if ref.startswith(("refs/heads/", "refs/tags/")):
+        ref = ref.split("/", 2)[2]
+    return (
+        f"{GITCODE_RAW_BASE}/{quote_component(namespace)}/{quote_component(repo_name)}"
+        f"/archive/refs/heads/{quote_component(ref)}{extension}"
+    )
+
+
 def rewrite_github_repo_url(
     url: str,
     *,
@@ -1270,72 +1327,86 @@ def rewrite_github_repo_url(
     client: BaseTargetClient,
     namespace: str,
     repo_name: str,
+    context: LinkContext | None = None,
 ) -> str | None:
-    source_owner, source_repo = source_full_name.split("/", 1)
+    gitcode = client.platform_name == "gitcode"
+    context = context or LinkContext()
+    if url.startswith("git@github.com:"):
+        remote = url.removeprefix("git@github.com:")
+        if gitcode and remote.removesuffix(".git").lower() == source_full_name.lower():
+            return f"git@gitcode.com:{namespace}/{repo_name}" + (".git" if remote.endswith(".git") else "")
+        return None
     try:
         parsed = urllib.parse.urlsplit(url)
     except ValueError:
         return None
     host = parsed.netloc.lower()
     path_parts = [urllib.parse.unquote(part) for part in parsed.path.split("/") if part]
-
-    def normalize_symbolic_ref(ref: str) -> str:
-        if ref.startswith("refs/heads/"):
-            return ref[len("refs/heads/") :]
-        if ref.startswith("refs/tags/"):
-            return ref[len("refs/tags/") :]
-        return ref
-
-    def match_repo_component(repo_component: str) -> tuple[bool, bool]:
-        if repo_component.lower() == source_repo.lower():
-            return True, False
-        if repo_component.lower().endswith(".git") and repo_component[:-4].lower() == source_repo.lower():
-            return True, True
-        return False, False
-
-    def split_raw_ref_path(parts: list[str]) -> tuple[str, str] | None:
-        if len(parts) < 2:
+    if host == "api.github.com" and gitcode:
+        if path_parts[:1] != ["repos"]:
             return None
-        if len(parts) >= 4 and parts[0] == "refs" and parts[1] in {"heads", "tags"}:
-            return "/".join(parts[:3]), "/".join(parts[3:])
-        return parts[0], "/".join(parts[1:])
+        path_parts = path_parts[1:]
+    if len(path_parts) < 2:
+        return None
+    source = "/".join(path_parts[:2]).lower()
+    keep_git_suffix = source != source_full_name.lower() and source.endswith(".git")
+    if source.removesuffix(".git") != source_full_name.lower() and source != source_full_name.lower():
+        return None
+    parts = path_parts[2:]
+    target_repo = client.repository_web_url(namespace, repo_name)
 
+    rewritten = None
+    raw_parts = None
     if host in GITHUB_WEB_HOSTS:
-        if len(path_parts) < 2:
-            return None
-        repo_matches, keep_git_suffix = match_repo_component(path_parts[1])
-        if path_parts[0].lower() != source_owner.lower() or not repo_matches:
-            return None
-        rewritten: str | None = None
-        if len(path_parts) == 2:
-            rewritten = client.repository_web_url(namespace, repo_name)
-            if keep_git_suffix:
-                rewritten = f"{rewritten}.git"
-        elif path_parts[2] == "blob" and len(path_parts) >= 5:
-            rewritten = client.blob_web_url(namespace, repo_name, path_parts[3], "/".join(path_parts[4:]))
-        elif path_parts[2] == "tree" and len(path_parts) >= 4:
-            rewritten = client.tree_web_url(namespace, repo_name, path_parts[3], "/".join(path_parts[4:]))
-        elif path_parts[2] == "raw" and len(path_parts) >= 5:
-            raw_ref_path = split_raw_ref_path(path_parts[3:])
-            if raw_ref_path is not None:
-                ref, raw_path = raw_ref_path
-                rewritten = client.raw_web_url(namespace, repo_name, normalize_symbolic_ref(ref), raw_path)
-        if rewritten is None:
-            return None
-        return with_original_query_fragment(rewritten, parsed)
-    if host in GITHUB_RAW_HOSTS:
-        if len(path_parts) < 4:
-            return None
-        repo_matches, _ = match_repo_component(path_parts[1])
-        if path_parts[0].lower() != source_owner.lower() or not repo_matches:
-            return None
-        raw_ref_path = split_raw_ref_path(path_parts[2:])
-        if raw_ref_path is None:
-            return None
-        ref, raw_path = raw_ref_path
-        rewritten = client.raw_web_url(namespace, repo_name, normalize_symbolic_ref(ref), raw_path)
-        return with_original_query_fragment(rewritten, parsed)
-    return None
+        if not parts:
+            rewritten = target_repo + (".git" if keep_git_suffix else "")
+        elif parts[0] == "raw":
+            raw_parts = parts[1:]
+        elif parts[0] in {"blob", "tree"}:
+            raw_query = gitcode and parts[0] == "blob" and re.search(r"(?:^|&)raw=(?:true|1)(?:&|$)", parsed.query, re.I)
+            if raw_query:
+                raw_parts = parts[1:]
+            else:
+                ref_path = split_ref_path(parts[1:], context, require_path=parts[0] == "blob")
+                if ref_path:
+                    method = client.blob_web_url if parts[0] == "blob" else client.tree_web_url
+                    rewritten = method(namespace, repo_name, *ref_path)
+        elif gitcode and parts[0] == "releases":
+            release_path = gitcode_release_path(parts[1:], context)
+            if release_path:
+                rewritten = f"{target_repo}/{release_path}"
+        elif gitcode and len(parts) >= 2 and parts[0] in {"commit", "compare"}:
+            ref = "/".join(parts[1:])
+            if ":" not in ref:
+                rewritten = f"{target_repo}/{parts[0]}/{quote_component(ref)}"
+        elif gitcode and parts[0] == "archive":
+            archive = re.fullmatch(r"(.+?)(\.tar\.gz|\.zip)", "/".join(parts[1:]))
+            if archive:
+                rewritten = gitcode_archive_url(namespace, repo_name, *archive.groups())
+    elif host in GITHUB_RAW_HOSTS:
+        raw_parts = parts
+    elif gitcode and host == "codeload.github.com" and len(parts) >= 2:
+        extension = {"zip": ".zip", "tar.gz": ".tar.gz", "legacy.zip": ".zip", "legacy.tar.gz": ".tar.gz"}.get(parts[0])
+        if extension:
+            rewritten = gitcode_archive_url(namespace, repo_name, "/".join(parts[1:]), extension)
+    elif gitcode and host == "api.github.com":
+        if parts == ["releases", "latest"] or (
+            parts[:2] == ["releases", "tags"] and "/".join(parts[2:]) in context.release_assets
+        ):
+            rewritten = f"{client.api_base}/repos/{quote_component(namespace)}/{quote_component(repo_name)}/{quote_repo_path('/'.join(parts))}"
+    if raw_parts is not None:
+        ref_path = split_ref_path(raw_parts, context, require_path=True)
+        if ref_path:
+            ref, path = ref_path
+            if gitcode and ref == context.default_branch:
+                ref = ""
+            rewritten = client.raw_web_url(namespace, repo_name, ref, path)
+            if gitcode:
+                query = "&".join(
+                    part for part in parsed.query.split("&") if part and part.partition("=")[0] not in {"ref", "raw"}
+                )
+                parsed = parsed._replace(query=query)
+    return with_original_query_fragment(rewritten, parsed) if rewritten else None
 
 
 def rewrite_readme_links(
@@ -1345,6 +1416,7 @@ def rewrite_readme_links(
     client: BaseTargetClient,
     namespace: str,
     repo_name: str,
+    context: LinkContext | None = None,
 ) -> tuple[str, int]:
     replacements = 0
 
@@ -1358,13 +1430,48 @@ def rewrite_readme_links(
             client=client,
             namespace=namespace,
             repo_name=repo_name,
+            context=context,
         )
         if rewritten and rewritten != stripped:
             replacements += 1
             return f"{rewritten}{trailing}"
         return original
 
-    return URL_PATTERN.sub(replace, content), replacements
+    content = URL_PATTERN.sub(replace, content)
+    if client.platform_name == "gitcode":
+        def replace_relative(match: re.Match[str]) -> str:
+            nonlocal replacements
+            original = match.group("path")
+            url = f"https://github.com/{source_full_name}/" + original.lstrip("./")
+            rewritten = rewrite_github_repo_url(
+                url, source_full_name=source_full_name, client=client,
+                namespace=namespace, repo_name=repo_name, context=context,
+            )
+            if rewritten:
+                replacements += 1
+                return rewritten
+            return original
+
+        content = RELATIVE_RELEASE_LINK.sub(replace_relative, content)
+    return content, replacements
+
+
+def find_rewrite_docs(clone_dir: Path, *, all_docs: bool) -> list[Path]:
+    readme = find_root_readme_path(clone_dir)
+    if not all_docs:
+        return [readme] if readme is not None and not readme.is_symlink() else []
+    tracked = run_command(git_repo_command(clone_dir, "ls-files", "-z")).stdout.split("\0")
+    paths = []
+    for item in filter(None, tracked):
+        path = Path(item)
+        if DOC_EXCLUDED_DIRS.intersection(part.lower() for part in path.parts[:-1]):
+            continue
+        full_path = clone_dir / path
+        if (path.suffix.lower() in DOC_SUFFIXES or path.name.lower() in {"readme", "readme.txt"}) and (
+            full_path.is_file() and not full_path.is_symlink()
+        ):
+            paths.append(full_path)
+    return paths
 
 
 def rewrite_target_readme_links(
@@ -1372,6 +1479,8 @@ def rewrite_target_readme_links(
     target: dict[str, Any],
     source_repo: dict[str, Any],
     workspace_root: Path,
+    *,
+    context: LinkContext | None = None,
 ) -> ReadmeRewriteResult:
     default_branch = str(source_repo.get("default_branch") or "").strip()
     if not default_branch:
@@ -1387,26 +1496,35 @@ def rewrite_target_readme_links(
             clone_dir,
             extra_headers=extra_headers,
         )
-        readme_path = find_root_readme_path(clone_dir)
-        if readme_path is None:
+        readme_paths = find_rewrite_docs(clone_dir, all_docs=client.platform_name == "gitcode")
+        if not readme_paths:
             return ReadmeRewriteResult(status="missing-readme")
-        try:
-            with open(readme_path, "r", encoding="utf-8", newline="") as handle:
-                original_content = handle.read()
-        except UnicodeDecodeError:
-            return ReadmeRewriteResult(status="non-utf8", readme_name=readme_path.name)
-        rewritten_content, replacements = rewrite_readme_links(
-            original_content,
-            source_full_name=source_repo["full_name"],
-            client=client,
-            namespace=namespace,
-            repo_name=repo_name,
-        )
-        if rewritten_content == original_content:
-            return ReadmeRewriteResult(status="unchanged", readme_name=readme_path.name, replacements=replacements)
-        with open(readme_path, "w", encoding="utf-8", newline="") as handle:
-            handle.write(rewritten_content)
-        relative_readme = readme_path.relative_to(clone_dir)
+        replaced_urls = 0
+        changed_paths = []
+        unreadable = 0
+        for readme_path in readme_paths:
+            try:
+                original_content = readme_path.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                unreadable += 1
+                continue
+            rewritten_content, replacements = rewrite_readme_links(
+                original_content,
+                source_full_name=source_repo["full_name"],
+                client=client,
+                namespace=namespace,
+                repo_name=repo_name,
+                context=context or LinkContext(default_branch=default_branch),
+            )
+            if rewritten_content != original_content:
+                readme_path.write_bytes(rewritten_content.encode("utf-8"))
+                changed_paths.append(str(readme_path.relative_to(clone_dir)))
+                replaced_urls += replacements
+        first_name = readme_paths[0].name
+        if unreadable == len(readme_paths):
+            return ReadmeRewriteResult(status="non-utf8", readme_name=first_name)
+        if not changed_paths:
+            return ReadmeRewriteResult(status="unchanged", readme_name=first_name)
         run_command(
             git_repo_command(clone_dir, "config", "user.name", REWRITE_COMMIT_NAME),
             safe_command=f"git -C {clone_dir} config user.name {REWRITE_COMMIT_NAME}",
@@ -1416,8 +1534,8 @@ def rewrite_target_readme_links(
             safe_command=f"git -C {clone_dir} config user.email {REWRITE_COMMIT_EMAIL}",
         )
         run_command(
-            git_repo_command(clone_dir, "add", "--", str(relative_readme)),
-            safe_command=f"git -C {clone_dir} add -- {relative_readme}",
+            git_repo_command(clone_dir, "add", "--", *changed_paths),
+            safe_command=f"git -C {clone_dir} add -- [changed documentation]",
         )
         run_command(
             git_repo_command(
@@ -1438,24 +1556,24 @@ def rewrite_target_readme_links(
             env=env,
             safe_command=f"git -C {clone_dir} push origin HEAD:{default_branch}",
         )
-        return ReadmeRewriteResult(status="committed", readme_name=readme_path.name, replacements=replacements)
+        return ReadmeRewriteResult(status="committed", replacements=replaced_urls, files_changed=len(changed_paths))
 
 
 def summarize_readme_rewrite(summary: SummaryBuffer, platform_name: str, result: ReadmeRewriteResult) -> None:
     if result.status == "missing-default-branch":
         summary.bullet(f"{platform_name}: README rewrite skipped because the source default branch is unknown")
     elif result.status == "missing-readme":
-        summary.bullet(f"{platform_name}: README rewrite skipped because no root README file was found")
+        summary.bullet(f"{platform_name}: link rewrite skipped because no documentation files were found")
     elif result.status == "non-utf8":
         summary.bullet(f"{platform_name}: {result.readme_name} rewrite skipped because the file is not valid UTF-8")
     elif result.status == "unchanged":
         summary.bullet(
-            f"{platform_name}: {result.readme_name} had no same-repo GitHub links that needed rewriting"
+            f"{platform_name}: documentation links already match the target"
         )
     elif result.status == "committed":
         summary.bullet(
-            f"{platform_name}: {result.readme_name} rewritten for target links "
-            f"({result.replacements} URLs) via a target-only commit"
+            f"{platform_name}: rewrote {result.replacements} documentation URLs in "
+            f"{result.files_changed} file(s) via a target-only commit"
         )
     else:
         raise SyncError(f"Unexpected README rewrite result status: {result.status}")
@@ -1719,13 +1837,37 @@ def sync_releases_to_target(
     asset_cache_root: Path,
     downloaded_assets: dict[tuple[str, str], Path],
     summary: SummaryBuffer,
+    *,
+    link_context: LinkContext | None = None,
 ) -> dict[str, int]:
     namespace = target["namespace"]
     repo_name = target["name"]
     target_releases = {release["tag_name"]: release for release in client.list_releases(namespace, repo_name)}
+    planned_links = None
+    if link_context is not None:
+        link_context.release_assets.update({
+            release["tag_name"]: {asset["name"] for asset in release["assets"] if asset.get("name")}
+            for release in target_releases.values()
+        })
+        planned_links = replace(
+            link_context,
+            release_assets={
+                **link_context.release_assets,
+                **{release["tag_name"]: {asset["name"] for asset in release["assets"]} for release in source_releases},
+            },
+            latest_release=next((release["tag_name"] for release in source_releases if not release["prerelease"]), ""),
+        )
     stats = {"created": 0, "recreated": 0, "updated": 0, "skipped": 0}
     for source_release in source_releases:
         tag_name = source_release["tag_name"]
+        if planned_links is not None:
+            body, count = rewrite_readme_links(
+                source_release["body"], source_full_name=source_client.full_name,
+                client=client, namespace=namespace, repo_name=repo_name, context=planned_links,
+            )
+            if count:
+                source_release = {**source_release, "body": body}
+                summary.bullet(f"{client.platform_name} release {tag_name}: rewrote {count} URLs in release notes")
         existing = target_releases.get(tag_name)
         if existing is None:
             log(f"[{client.platform_name}] Creating release {tag_name}")
@@ -1745,6 +1887,11 @@ def sync_releases_to_target(
                     f"{client.platform_name} release {tag_name}: size probe unavailable for "
                     f"{', '.join(asset_comparison.unknown_size)}; treated as unchanged"
                 )
+            continue
+
+        if asset_comparison.match and client.platform_name == "gitcode":
+            client.update_release(namespace, repo_name, existing, source_release)
+            stats["updated"] += 1
             continue
 
         recreated = client.delete_release(namespace, repo_name, existing)
@@ -1771,6 +1918,9 @@ def sync_releases_to_target(
                 f"because delete-and-recreate is not available"
             )
         stats["updated"] += 1
+    if link_context is not None and planned_links is not None:
+        link_context.release_assets = planned_links.release_assets
+        link_context.latest_release = planned_links.latest_release
     return stats
 
 
@@ -1814,6 +1964,10 @@ def handle_sync_entry(args: argparse.Namespace) -> None:
 
             log(f"Cloning mirror for {source_spec['full_name']}")
             mirror_clone(source_client, mirror_dir)
+            refs = tuple(
+                ref.split("/", 2)[2]
+                for ref in list_local_refs(mirror_dir, "refs/heads") | list_local_refs(mirror_dir, "refs/tags")
+            )
             lfs_detected = detect_lfs(mirror_dir)
             summary.bullet(f"LFS detected in source refs: {'yes' if lfs_detected else 'no'}")
             if lfs_detected and not entry["lfs"]:
@@ -1854,29 +2008,38 @@ def handle_sync_entry(args: argparse.Namespace) -> None:
 
                     client.post_push_finalize(target, repo_data, summary)
 
-                    if target.get("rewrite_readme_links"):
-                        rewrite_result = rewrite_target_readme_links(client, target, repo_data, temp_dir)
-                        summarize_readme_rewrite(summary, platform_name, rewrite_result)
-                    else:
-                        summary.bullet(f"{platform_name}: README link rewrite disabled for this target")
-
+                    link_context = LinkContext(default_branch=repo_data.get("default_branch") or "", refs=refs)
                     if target["sync_releases"]:
-                        release_stats = sync_releases_to_target(
-                            client,
-                            target,
-                            source_client,
-                            source_releases,
-                            asset_cache_root,
-                            downloaded_assets,
-                            summary,
-                        )
-                        summary.bullet(
-                            f"{platform_name}: releases created={release_stats['created']} "
-                            f"recreated={release_stats['recreated']} updated={release_stats['updated']} "
-                            f"skipped={release_stats['skipped']}"
-                        )
+                        rewrite_release_links = platform_name == "gitcode" and target.get("rewrite_readme_links")
+                        try:
+                            release_stats = sync_releases_to_target(
+                                client,
+                                target,
+                                source_client,
+                                source_releases,
+                                asset_cache_root,
+                                downloaded_assets,
+                                summary,
+                                link_context=link_context if rewrite_release_links else None,
+                            )
+                        except SyncError as exc:
+                            message = f"{platform_name} release sync failed: {exc}"
+                            summary.bullet(message)
+                            target_errors.append(message)
+                        else:
+                            summary.bullet(
+                                f"{platform_name}: releases created={release_stats['created']} "
+                                f"recreated={release_stats['recreated']} updated={release_stats['updated']} "
+                                f"skipped={release_stats['skipped']}"
+                            )
                     else:
                         summary.bullet(f"{platform_name}: release sync disabled for this target")
+
+                    if target.get("rewrite_readme_links"):
+                        rewrite_result = rewrite_target_readme_links(client, target, repo_data, temp_dir, context=link_context)
+                        summarize_readme_rewrite(summary, platform_name, rewrite_result)
+                    else:
+                        summary.bullet(f"{platform_name}: documentation link rewrite disabled for this target")
                 except Exception as exc:
                     message = f"{platform_name} failed: {exc}"
                     summary.bullet(message)

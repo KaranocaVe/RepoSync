@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "repo_sync.py"
@@ -116,11 +117,67 @@ class RewriteTests(unittest.TestCase):
         self.assertIn("https://gitcode.com/mirror/repo.git", rewritten)
         self.assertIn("https://gitcode.com/mirror/repo/blob/main/docs/guide.md#L1", rewritten)
         self.assertIn("https://gitcode.com/mirror/repo/tree/main/docs", rewritten)
-        self.assertIn("https://raw.gitcode.com/mirror/repo/raw/main/tools/install.sh", rewritten)
-        self.assertIn("https://raw.gitcode.com/mirror/repo/raw/main/assets/logo.svg", rewritten)
+        self.assertIn("https://api.gitcode.com/api/v5/repos/mirror/repo/raw/tools/install.sh?ref=main", rewritten)
+        self.assertIn("https://api.gitcode.com/api/v5/repos/mirror/repo/raw/assets/logo.svg?ref=main", rewritten)
         self.assertIn("https://github.com/other/repo/blob/main/README.md", rewritten)
         self.assertIn("https://github.com/owner/repo/issues/1", rewritten)
         self.assertIn("https://github.com/owner/repo/releases/download/v1.0.0/app.tar.gz", rewritten)
+
+    def test_gitcode_rewrites_verified_release_and_archive_routes(self) -> None:
+        source = "https://github.com/owner/repo"
+        target = "https://gitcode.com/mirror/repo"
+        target_api = "https://api.gitcode.com/api/v5/repos/mirror/repo"
+        raw = "https://raw.gitcode.com/mirror/repo"
+        cases = {
+            f"{source}/releases": f"{target}/releases",
+            f"{source}/releases/latest": f"{target}/releases/latest",
+            f"{source}/releases/tag/v2.0.0#notes": f"{target}/releases/v2.0.0#notes",
+            f"{source}/releases/download/v2.0.0/app%20(arm).zip": f"{target}/releases/download/v2.0.0/app%20%28arm%29.zip",
+            f"{source}/releases/latest/download/checksums.txt": f"{target}/releases/download/v2.0.0/checksums.txt",
+            f"{source}/releases/download/v1.0.0/missing.zip": f"{source}/releases/download/v1.0.0/missing.zip",
+            f"{source}/releases/tag/v1.0.0": f"{source}/releases/tag/v1.0.0",
+            f"{source}/archive/refs/tags/v2.0.0.tar.gz": f"{raw}/archive/refs/heads/v2.0.0.tar.gz",
+            "https://codeload.github.com/owner/repo/zip/refs/heads/main": f"{raw}/archive/refs/heads/main.zip",
+            f"{source}/compare/v1.0.0...v2.0.0": f"{target}/compare/v1.0.0...v2.0.0",
+            "https://api.github.com/repos/owner/repo/releases/latest": f"{target_api}/releases/latest",
+            "git@github.com:owner/repo.git": "git@gitcode.com:mirror/repo.git",
+            "../../releases": f"{target}/releases",
+            f"{source}/wiki/Install": f"{source}/wiki/Install",
+            f"{source}/pull/1": f"{source}/pull/1",
+            "https://github.com/user-attachments/assets/id": "https://github.com/user-attachments/assets/id",
+        }
+        content = " ".join(f"[link]({url})" for url in cases)
+        context = repo_sync.LinkContext(
+            default_branch="main", refs=("main",),
+            release_assets={"v2.0.0": {"app (arm).zip", "checksums.txt"}},
+            latest_release="v2.0.0",
+        )
+        args = dict(source_full_name="owner/repo", client=repo_sync.GitCodeTargetClient("token"),
+                    namespace="mirror", repo_name="repo", context=context)
+        rewritten, replacements = repo_sync.rewrite_readme_links(content, **args)
+        self.assertEqual(rewritten, " ".join(f"[link]({url})" for url in cases.values()))
+        self.assertEqual(replacements, sum(key != value for key, value in cases.items()))
+        self.assertEqual(repo_sync.rewrite_readme_links(rewritten, **args), (rewritten, 0))
+
+    def test_gitcode_raw_keeps_fragment_query_and_full_refs(self) -> None:
+        content = (
+            'curl "https://github.com/owner/repo/raw/refs/heads/feature/docs/path/install.sh#$(date +%s)"\n'
+            "https://raw.githubusercontent.com/owner/repo/HEAD/install.ps1\n"
+            "[asset](https://github.com/owner/repo/blob/main/assets/File%20(1).png?raw=true&x=one%20two#icon)"
+        )
+        raw = "https://api.gitcode.com/api/v5/repos/mirror/repo/raw"
+        rewritten, count = repo_sync.rewrite_readme_links(
+            content, source_full_name="owner/repo", client=repo_sync.GitCodeTargetClient("token"),
+            namespace="mirror", repo_name="repo",
+            context=repo_sync.LinkContext(default_branch="main", refs=("feature/docs", "main")),
+        )
+        self.assertEqual(count, 3)
+        self.assertEqual(
+            rewritten,
+            f'curl "{raw}/path/install.sh?ref=feature%2Fdocs#$(date +%s)"\n'
+            f"{raw}/install.ps1\n"
+            f"[asset]({raw}/assets/File%20%281%29.png?x=one%20two#icon)",
+        )
 
     def test_gitcode_upload_candidate_parsing_tolerates_malformed_url(self) -> None:
         client = repo_sync.GitCodeTargetClient("token")
@@ -169,6 +226,20 @@ class RewriteTests(unittest.TestCase):
 
 
 class ReadmeSelectionTests(unittest.TestCase):
+    def test_gitcode_selects_tracked_localized_and_nested_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir_name:
+            root = Path(tmp_dir_name)
+            repo_sync.run_command(["git", "init", str(root)])
+            files = ["README.md", "README_zh.md", "docs/Guide.mdx", "vendor/lib/README.md", "tools/install.sh"]
+            for name in [*files, "untracked.md"]:
+                path = root / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_text("test", encoding="utf-8")
+            (root / "alias.md").symlink_to("README.md")
+            repo_sync.run_command(repo_sync.git_repo_command(root, "add", "--", *files, "alias.md"))
+            actual = repo_sync.find_rewrite_docs(root, all_docs=True)
+            self.assertEqual({str(path.relative_to(root)) for path in actual}, set(files[:3]))
+
     def test_find_root_readme_path_prefers_priority_case_insensitive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir_name:
             root_dir = Path(tmp_dir_name)
@@ -212,9 +283,13 @@ class ReadmeRewriteGitFlowTests(unittest.TestCase):
                 "Docs: https://github.com/source/repo/blob/main/docs/guide.md\n",
                 encoding="utf-8",
             )
+            (seed_dir / "README_zh.md").write_text(
+                "下载：https://github.com/source/repo/releases/tag/v2\n",
+                encoding="utf-8",
+            )
             repo_sync.run_command(
-                repo_sync.git_repo_command(seed_dir, "add", "--", "README.md"),
-                safe_command=f"git -C {seed_dir} add -- README.md",
+                repo_sync.git_repo_command(seed_dir, "add", "--", "README.md", "README_zh.md"),
+                safe_command=f"git -C {seed_dir} add -- README.md README_zh.md",
             )
             repo_sync.run_command(
                 repo_sync.git_repo_command(seed_dir, "commit", "-m", "seed"),
@@ -248,6 +323,48 @@ class ReadmeRewriteGitFlowTests(unittest.TestCase):
             second = repo_sync.rewrite_target_readme_links(client, target, source_repo, tmp_dir)
             self.assertEqual(second.status, "unchanged")
             self.assertEqual(second.replacements, 0)
+
+            client.platform_name = "gitcode"
+            context = repo_sync.LinkContext(default_branch="main", release_assets={"v2": set()})
+            result = repo_sync.rewrite_target_readme_links(client, target, source_repo, tmp_dir, context=context)
+            self.assertEqual((result.status, result.files_changed, result.replacements), ("committed", 1, 1))
+            localized_readme = repo_sync.run_command(
+                ["git", "--git-dir", str(remote_dir), "show", "main:README_zh.md"],
+            ).stdout
+            self.assertIn("https://mirror.example/mirror/repo/releases/v2", localized_readme)
+
+
+class ReleaseRewriteTests(unittest.TestCase):
+    def test_existing_release_notes_update_without_replacing_assets(self) -> None:
+        client = repo_sync.GitCodeTargetClient("token")
+        client.list_releases = Mock(return_value=[client.normalize_release({
+            "tag_name": "v2", "name": "v2", "body": "old", "assets": [
+                {"name": "v2.zip", "browser_download_url": "https://raw.gitcode.com/owner/repo/archive/refs/heads/v2.zip"},
+                {"name": "package.zip", "size": 100},
+            ],
+        })])
+        client.update_release = Mock()
+        client.delete_release = Mock()
+        client.upload_release_asset = Mock()
+        source = repo_sync.GitHubSourceClient("owner/repo", private=False, source_token=None, actions_token=None)
+        release = {
+            "tag_name": "v2", "name": "v2", "prerelease": False,
+            "body": "https://github.com/owner/repo/releases/download/v2/package.zip",
+            "assets": [{"name": "package.zip", "size": 100}],
+        }
+        context = repo_sync.LinkContext()
+        with tempfile.TemporaryDirectory() as tmp_dir_name:
+            stats = repo_sync.sync_releases_to_target(
+                client, {"namespace": "mirror", "name": "repo"}, source, [release], Path(tmp_dir_name), {},
+                repo_sync.SummaryBuffer("test"), link_context=context,
+            )
+        self.assertEqual(stats, {"created": 0, "recreated": 0, "updated": 1, "skipped": 0})
+        self.assertEqual(client.update_release.call_args.args[3]["body"],
+                         "https://gitcode.com/mirror/repo/releases/download/v2/package.zip")
+        self.assertEqual(context.latest_release, "v2")
+        self.assertEqual(context.release_assets, {"v2": {"package.zip"}})
+        client.delete_release.assert_not_called()
+        client.upload_release_asset.assert_not_called()
 
 
 if __name__ == "__main__":
