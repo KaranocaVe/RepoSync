@@ -668,6 +668,17 @@ class GitHubSourceClient:
             "assets": assets,
         }
 
+    def latest_release_tag(self) -> str:
+        release = self.http.request(
+            "GET", f"{GITHUB_API_BASE}/repos/{self.full_name}/releases/latest",
+            headers=self._api_headers(), expected=(200,), allow_404=True,
+        )
+        if release is None:
+            return ""
+        if not isinstance(release, dict) or not isinstance(release.get("tag_name"), str):
+            raise SyncError(f"Unexpected GitHub latest release response for {self.full_name}")
+        return release["tag_name"]
+
     def download_release_asset(self, asset: dict[str, Any], destination: Path) -> None:
         headers = {"Accept": "application/octet-stream"}
         url = asset.get("browser_download_url")
@@ -1855,7 +1866,7 @@ def sync_releases_to_target(
                 **link_context.release_assets,
                 **{release["tag_name"]: {asset["name"] for asset in release["assets"]} for release in source_releases},
             },
-            latest_release=next((release["tag_name"] for release in source_releases if not release["prerelease"]), ""),
+            latest_release=source_client.latest_release_tag() if source_releases else "",
         )
     stats = {"created": 0, "recreated": 0, "updated": 0, "skipped": 0}
     for source_release in source_releases:

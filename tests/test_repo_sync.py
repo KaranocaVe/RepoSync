@@ -347,6 +347,7 @@ class ReleaseRewriteTests(unittest.TestCase):
         client.delete_release = Mock()
         client.upload_release_asset = Mock()
         source = repo_sync.GitHubSourceClient("owner/repo", private=False, source_token=None, actions_token=None)
+        source.latest_release_tag = Mock(return_value="v2")
         release = {
             "tag_name": "v2", "name": "v2", "prerelease": False,
             "body": "https://github.com/owner/repo/releases/download/v2/package.zip",
